@@ -1,0 +1,385 @@
+# -*- coding: utf-8 -*-
+"""YouTube 욕설 댓글 수집기 (Google API 키 불필요) + 분석기 연동
+
+- youtube_video_urls.txt에 동영상 URL/ID를 한 줄에 하나씩 입력 (최대 10개)
+- 시발/씨발/ㅅ발/ㅅㅂ 포함 댓글만 지정 CSV에 이어쓰기
+- [라벨링]에서 감정을 고르면 data/50_유튜브_라벨.csv (문장,라벨)에 저장
+  → 분석기에서 [새로고침(재학습)]을 누르면 학습에 반영됩니다.
+- 이 파일은 분석기 파일과 같은 폴더에 두세요.
+
+주의: YouTube 페이지 구조/접근 제한에 따라 수집이 실패하거나 일부 댓글이 누락될 수 있음.
+"""
+import csv
+import importlib.util
+import re
+import sys
+import threading
+import urllib.parse
+import tkinter as tk
+from datetime import datetime, timezone
+from tkinter import ttk, filedialog, messagebox
+from pathlib import Path
+
+TARGET = re.compile(r"(?:시발|씨발|ㅅ발|ㅅㅂ)", re.IGNORECASE)
+URL_FILE = Path(__file__).resolve().with_name("youtube_video_urls.txt")
+MAX_VIDEOS = 10
+FIELDS = [
+    "동영상순서", "동영상제목", "동영상URL", "댓글유형",
+    "댓글ID", "상위댓글ID", "댓글", "작성일", "좋아요", "라벨"
+]
+LABELS = ["분노", "좌절", "놀람", "친밀", "강조"]
+DATA_DIR = Path(__file__).resolve().with_name("data")
+EXPORT_FILE = DATA_DIR / "50_유튜브_라벨.csv"
+
+
+# ───────────── 분석기 연동 ─────────────
+def to_sentence(text):
+    """분석기가 읽을 수 있게 정리: ㅅㅂ/ㅅ발 → 시발, 줄바꿈 → 공백."""
+    return " ".join(re.sub(r"ㅅ[ㅂ발]", "시발", text).split())
+
+
+def read_csv_rows(path):
+    for enc in ("utf-8-sig", "cp949"):  # 엑셀에서 다시 저장한 파일도 읽기
+        try:
+            with open(path, newline="", encoding=enc) as file:
+                return list(csv.reader(file))
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("CSV 인코딩을 읽을 수 없습니다. UTF-8로 저장해 주세요.")
+
+
+def labeled_sentences():
+    """data 폴더에 이미 라벨이 있는 문장."""
+    done = set()
+    for path in DATA_DIR.glob("*.csv"):
+        done.update(r[0].strip() for r in read_csv_rows(path)
+                    if len(r) >= 2 and r[1].strip() in LABELS)
+    return done
+
+
+def export_label(sentence, label):
+    DATA_DIR.mkdir(exist_ok=True)
+    new = not EXPORT_FILE.exists() or EXPORT_FILE.stat().st_size == 0
+    with EXPORT_FILE.open("a", newline="", encoding="utf-8-sig" if new else "utf-8") as file:
+        csv.writer(file).writerow([sentence, label])
+
+
+def load_unlabeled(path):
+    """수집 CSV를 읽는다. 라벨 칸이 채워진 행은 바로 내보내고, 빈 행만 돌려준다."""
+    rows = read_csv_rows(path)
+    if not rows or "댓글" not in rows[0]:
+        raise ValueError("수집기가 만든 CSV가 아닙니다. ('댓글' 열이 없음)")
+    header, done, pending, auto = rows[0], labeled_sentences(), [], 0
+    for values in rows[1:]:
+        row = dict(zip(header, values))
+        sentence = to_sentence(row.get("댓글", ""))
+        label = row.get("라벨", "").strip()
+        if not TARGET.search(sentence) or sentence in done:
+            continue
+        done.add(sentence)
+        if label in LABELS:
+            export_label(sentence, label)
+            auto += 1
+        else:
+            pending.append(sentence)
+    return pending, auto
+
+
+class LabelWindow(tk.Toplevel):
+    def __init__(self, master, pending):
+        super().__init__(master)
+        self.title("감정 라벨링")
+        self.geometry("620x320")
+        self.pending, self.pos, self.saved = pending, 0, 0
+        self.progress = ttk.Label(self)
+        self.progress.pack(anchor="w", padx=12, pady=(12, 4))
+        self.text = tk.Text(self, height=9, wrap="word", font=("", 12))
+        self.text.pack(fill="both", expand=True, padx=12)
+        row = ttk.Frame(self)
+        row.pack(pady=10)
+        for i, label in enumerate(LABELS, 1):
+            ttk.Button(row, text=f"{i}. {label}", width=9,
+                       command=lambda l=label: self.choose(l)).pack(side="left", padx=2)
+            self.bind(str(i), lambda e, l=label: self.choose(l))
+        ttk.Button(row, text="0. 건너뛰기", command=lambda: self.choose(None)).pack(side="left", padx=(10, 0))
+        self.bind("0", lambda e: self.choose(None))
+        self.focus_force()
+        self.grab_set()
+        self.show()
+
+    def show(self):
+        self.progress.config(text=f"{self.pos + 1}/{len(self.pending)} · 저장 {self.saved}건 "
+                                  "(숫자키 1~5, 건너뛰기 0)")
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.insert("end", self.pending[self.pos])
+        self.text.config(state="disabled")
+
+    def choose(self, label):
+        if self.pos >= len(self.pending):
+            return
+        if label:
+            try:
+                export_label(self.pending[self.pos], label)
+            except OSError as exc:
+                messagebox.showerror("저장 실패", f"파일이 열려 있는지 확인해 주세요.\n{exc}", parent=self)
+                return
+            self.saved += 1
+        self.pos += 1
+        if self.pos < len(self.pending):
+            self.show()
+            return
+        messagebox.showinfo("라벨링 완료", f"{self.saved}건 저장\n{EXPORT_FILE}\n\n"
+                            "분석기에서 [새로고침(재학습)]을 눌러 주세요.", parent=self)
+        self.destroy()
+
+
+# ───────────── 댓글 수집 ─────────────
+def ensure_ytdlp():
+    if importlib.util.find_spec("yt_dlp") is None:
+        raise RuntimeError(
+            "필수 수집 모듈(yt-dlp)이 설치되어 있지 않습니다.\n"
+            "명령 프롬프트에서 다음 명령을 한 번 실행해 주세요:\n\n"
+            f'"{sys.executable}" -m pip install -U yt-dlp'
+        )
+    import yt_dlp
+    return yt_dlp
+
+
+def extract_video_id(value):
+    value = value.strip()
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", value):
+        return value
+    parsed = urllib.parse.urlparse(value)
+    host = (parsed.netloc or "").lower()
+    candidate = None
+    if "youtu.be" in host:
+        candidate = parsed.path.strip("/").split("/")[0]
+    elif "youtube.com" in host or "youtube-nocookie.com" in host:
+        query = urllib.parse.parse_qs(parsed.query)
+        candidate = (query.get("v") or [None])[0]
+        if not candidate:
+            parts = [p for p in parsed.path.split("/") if p]
+            if len(parts) >= 2 and parts[0] in ("shorts", "embed", "live"):
+                candidate = parts[1]
+    return candidate if candidate and re.fullmatch(r"[A-Za-z0-9_-]{11}", candidate) else None
+
+
+def load_video_ids():
+    if not URL_FILE.exists():
+        raise FileNotFoundError(
+            f"동영상 목록 파일이 없습니다.\n{URL_FILE}\n\n"
+            "프로그램과 같은 폴더에 youtube_video_urls.txt 파일을 만들고\n"
+            "동영상 URL을 한 줄에 하나씩, 원하는 순서대로 입력하세요."
+        )
+    ids, invalid, seen = [], [], set()
+    for line_no, line in enumerate(URL_FILE.read_text(encoding="utf-8-sig").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        video_id = extract_video_id(line)
+        if not video_id:
+            invalid.append(f"{line_no}행: {line}")
+        elif video_id not in seen:
+            ids.append(video_id)
+            seen.add(video_id)
+    if not ids:
+        raise ValueError("유효한 YouTube 동영상 URL/ID가 없습니다.")
+    return ids[:MAX_VIDEOS], invalid
+
+
+def as_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, dict):
+        return "".join(str(x.get("text", "")) for x in value.get("runs", []) if isinstance(x, dict))
+    return str(value)
+
+
+def collect_video_comments(video_id, index, progress):
+    """yt-dlp의 댓글 추출 기능으로 댓글/답글을 수집한다. API 키는 사용하지 않는다."""
+    yt_dlp = ensure_ytdlp()
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    opts = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "getcomments": True,
+        "extractor_args": {
+            "youtube": {
+                "comment_sort": ["new"],
+                "max_comments": ["all,all,all,all,all"],
+            }
+        },
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    title = info.get("title") or "(제목 확인 불가)"
+    comments = info.get("comments") or []
+    rows = []
+    total = len(comments)
+    for n, comment in enumerate(comments, 1):
+        text = as_text(comment.get("text"))
+        if not TARGET.search(text):
+            continue
+        parent = comment.get("parent") or ""
+        parent = "" if parent == "root" else parent  # yt-dlp는 최상위 댓글을 root로 표시
+        timestamp = comment.get("timestamp")
+        if timestamp:
+            date_text = datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+        else:
+            date_text = comment.get("time_text") or ""
+        rows.append({
+            "동영상순서": index,
+            "동영상제목": title,
+            "동영상URL": url,
+            "댓글유형": "답글" if parent else "최상위댓글",
+            "댓글ID": comment.get("id") or "",
+            "상위댓글ID": parent,
+            "댓글": text,
+            "작성일": date_text,
+            "좋아요": comment.get("like_count") or 0,
+            "라벨": "",
+        })
+        if n % 100 == 0:
+            progress(f"{index}번째 동영상 댓글 확인 중 · {n}/{total}개 · 발견 {len(rows)}개")
+    return title, rows
+
+
+def append_rows(output_path, rows):
+    output = Path(output_path)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    needs_header = not output.exists() or output.stat().st_size == 0
+    # BOM은 새 CSV에만 기록하고, 이후 이어쓰기 때 중복 BOM이 들어가지 않도록 함.
+    encoding = "utf-8-sig" if needs_header else "utf-8"
+    with output.open("a", newline="", encoding=encoding) as file:
+        writer = csv.DictWriter(file, fieldnames=FIELDS)
+        if needs_header:
+            writer.writeheader()
+        if rows:
+            writer.writerows(rows)
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("YouTube 댓글 수집기 (API 키 불필요)")
+        self.geometry("660x210")
+        self.minsize(570, 190)
+        self.output_path = tk.StringVar(value=str(Path.home() / "Desktop" / "youtube_slang_comments.csv"))
+        self.status = tk.StringVar(value="youtube_video_urls.txt에 동영상 URL을 순서대로 입력한 뒤 확인을 누르세요.")
+        self.build_ui()
+
+    def build_ui(self):
+        frame = ttk.Frame(self, padding=22)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="CSV 저장 경로", font=("", 11, "bold")).pack(anchor="w", pady=(0, 8))
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        ttk.Entry(row, textvariable=self.output_path, font=("", 10)).pack(side="left", fill="x", expand=True, ipady=6)
+        ttk.Button(row, text="경로 지정", command=self.choose_path).pack(side="left", padx=(8, 0), ipady=3)
+        button_row = ttk.Frame(frame)
+        button_row.pack(fill="x", pady=(16, 7))
+        self.confirm_button = ttk.Button(button_row, text="확인", command=self.start)
+        self.confirm_button.pack(side="right", ipadx=24, ipady=5)
+        self.label_button = ttk.Button(button_row, text="라벨링 → 분석기로 보내기", command=self.open_labeling)
+        self.label_button.pack(side="left", ipadx=8, ipady=5)
+        ttk.Label(frame, textvariable=self.status, foreground="#555", wraplength=610).pack(anchor="w")
+
+    def choose_path(self):
+        path = filedialog.asksaveasfilename(
+            title="CSV 저장 경로 선택", defaultextension=".csv", confirmoverwrite=False,
+            initialfile="youtube_slang_comments.csv", filetypes=[("CSV 파일", "*.csv")]
+        )
+        if path:
+            self.output_path.set(path)
+
+    def open_labeling(self):
+        path = self.output_path.get().strip()
+        if not Path(path).is_file():
+            path = filedialog.askopenfilename(title="수집한 CSV 선택", filetypes=[("CSV 파일", "*.csv")])
+        if not path:
+            return
+        try:
+            pending, auto = load_unlabeled(path)
+        except Exception as exc:
+            messagebox.showerror("불러오기 오류", str(exc))
+            return
+        if auto:
+            messagebox.showinfo("자동 반영", f"라벨 칸이 채워진 {auto}건을 분석기 데이터에 저장했습니다.")
+        if pending:
+            LabelWindow(self, pending)
+        else:
+            messagebox.showinfo("라벨링", "새로 라벨링할 댓글이 없습니다.")
+
+    def start(self):
+        output = self.output_path.get().strip()
+        if not output:
+            messagebox.showwarning("저장 경로", "CSV 저장 경로를 지정해 주세요.")
+            return
+        if not output.lower().endswith(".csv"):
+            output += ".csv"
+            self.output_path.set(output)
+        try:
+            ensure_ytdlp()
+            video_ids, invalid = load_video_ids()
+        except Exception as exc:
+            messagebox.showerror("준비 또는 동영상 목록 오류", str(exc))
+            return
+        self.confirm_button.config(state="disabled")
+        self.label_button.config(state="disabled")
+        self.status.set(f"수집 시작 · 동영상 {len(video_ids)}개")
+        threading.Thread(target=self.worker, args=(video_ids, output, invalid), daemon=True).start()
+
+    def show_video_result_and_wait(self, index, total, title, count):
+        event = threading.Event()
+
+        def show():
+            messagebox.showinfo(
+                f"{index}/{total}번째 동영상 완료",
+                f"동영상: {title}\n\n욕설 포함 댓글 발견: {count}개\n\n지정한 CSV에 이어 저장했습니다."
+            )
+            event.set()
+        self.after(0, show)
+        event.wait()
+
+    def worker(self, video_ids, output, invalid):
+        total_found, completed, errors = 0, 0, []
+        for index, video_id in enumerate(video_ids, 1):
+            try:
+                self.after(0, self.status.set, f"{index}/{len(video_ids)}번째 동영상 처리 중")
+                title, rows = collect_video_comments(
+                    video_id, index,
+                    lambda msg: self.after(0, self.status.set, msg)
+                )
+                append_rows(output, rows)
+                total_found += len(rows)
+                completed += 1
+                self.show_video_result_and_wait(index, len(video_ids), title, len(rows))
+            except Exception as exc:
+                errors.append(f"{index}번째 동영상 ({video_id}): {exc}")
+        summary = (
+            f"전체 작업 완료\n\n처리 성공 동영상: {completed}/{len(video_ids)}개\n"
+            f"이번 실행에서 발견한 댓글: {total_found}개\n\n저장 위치:\n{output}"
+        )
+        if invalid:
+            summary += "\n\n유효하지 않은 주소:\n" + "\n".join(invalid[:5])
+        if errors:
+            summary += "\n\n처리 오류:\n" + "\n".join(errors[:5])
+        self.after(0, self.finish, not errors, summary, total_found)
+
+    def finish(self, success, summary, found):
+        self.confirm_button.config(state="normal")
+        self.label_button.config(state="normal")
+        self.status.set("작업 완료" if success else "일부 오류 발생")
+        if success:
+            messagebox.showinfo("전체 수집 완료", summary)
+        else:
+            messagebox.showwarning("수집 결과", summary)
+        if found and messagebox.askyesno("라벨링", "지금 감정 라벨을 붙여 분석기로 보낼까요?"):
+            self.open_labeling()
+
+
+if __name__ == "__main__":
+    App().mainloop()
