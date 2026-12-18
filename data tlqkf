@@ -1,0 +1,553 @@
+# -*- coding: utf-8 -*-
+"""
+같은 욕설, 다른 감정: '시발'의 맥락 기반 감정 분석 (v2, 성장형)
+
+- 이 파일과 같은 위치의 data 폴더에 있는 *.csv 를 모두 읽어서 학습합니다.
+- CSV를 더 넣고 [새로고침]만 하면 모델이 다시 학습됩니다. (표준 라이브러리만 사용)
+- CSV 형식: 문장,라벨   (라벨: 분노/좌절/놀람/친밀/강조, 헤더는 있어도 자동으로 무시)
+- 같은 문장이 여러 번 나오면 파일명 순서상 '나중 파일'의 라벨이 이깁니다. (정정용)
+"""
+import csv, glob, math, os, random, re, shutil, subprocess, sys
+from collections import Counter, defaultdict
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+LABELS = ["분노", "좌절", "놀람", "친밀", "강조"]
+TARGET = re.compile(r"[시씨]발")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+FEEDBACK_FILE = "99_앱에서_추가.csv"
+
+# ───────────── 1) 기존 규칙 기반 분류기 (고정 사전, 비교용) ─────────────
+CUES = {
+    "분노": ["꺼져", "닥쳐", "죽", "새끼", "열받", "짜증", "가만", "뭐하는", "너"],
+    "좌절": ["망했", "또", "지각", "놓쳤", "현타", "힘들", "지쳤", "시험", "늦"],
+    "놀람": ["대박", "헐", "실화", "소름", "미쳤", "믿기", "와"],
+    "친밀": ["ㅋ", "ㅎㅎ", "인마", "오랜만", "보고싶", "야", "웃기"],
+    "강조": ["맛있", "좋", "최고", "예쁘", "완전", "너무", "진짜"],
+}
+SAMPLE = [
+    ("시발 너 지금 뭐하는 거야", "분노"), ("꺼져 시발 다시는 오지 마", "분노"),
+    ("아 시발 또 지각이네 망했다...", "좌절"), ("시발 시험 망했다 ㅠㅠ", "좌절"),
+    ("시발 대박 이거 실화냐?", "놀람"), ("헐 시발 소름 돋았어", "놀람"),
+    ("야 시발 오랜만이다 ㅋㅋㅋ", "친밀"), ("인마 시발 보고싶었다 ㅎㅎ", "친밀"),
+    ("이거 시발 완전 맛있다", "강조"), ("시발 진짜 최고다 이 노래", "강조"),
+]
+
+
+def context_clf(text, n=3):
+    toks = text.split()
+    idx = [i for i, t in enumerate(toks) if TARGET.search(t)]
+    window = " ".join(" ".join(toks[max(0, i - n):i + n + 1]) for i in idx)
+    scores, evid = Counter(), []
+    for lab, cues in CUES.items():
+        for c in cues:
+            if c in window:
+                scores[lab] += 2; evid.append(f"{c}→{lab}(창+2)")
+            elif c in text:
+                scores[lab] += 1; evid.append(f"{c}→{lab}(문장+1)")
+    if "!" in text: scores["분노"] += 1; scores["놀람"] += 1
+    if "?" in text: scores["놀람"] += 1
+    if "..." in text or re.search("[ㅠㅜ]", text): scores["좌절"] += 2
+    if not scores:
+        return "분노", scores, ["단서 없음 → 기본값 분노"]
+    return max(LABELS, key=lambda l: scores[l]), scores, evid
+
+
+# ───────────── 2) 데이터 폴더 읽기 ─────────────
+def read_rows(path):
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            with open(path, newline="", encoding=enc) as fh:
+                return list(csv.reader(fh))
+        except UnicodeDecodeError:
+            continue
+    return []
+
+
+def load_dataset():
+    """data 폴더의 모든 CSV를 합쳐 [(문장, 라벨, 출처파일)]과 통계를 돌려준다."""
+    os.makedirs(DATA_DIR, exist_ok=True)
+    files = sorted(glob.glob(os.path.join(DATA_DIR, "*.csv")))
+    if not files:  # 처음 실행: 예시 파일 생성
+        p = os.path.join(DATA_DIR, "00_기본예시.csv")
+        with open(p, "w", newline="", encoding="utf-8-sig") as fh:
+            csv.writer(fh).writerows(SAMPLE)
+        files = [p]
+    merged, st = {}, {"files": [], "invalid": 0, "no_target": 0, "dups": 0, "conflicts": 0}
+    for p in files:
+        name, valid = os.path.basename(p), 0
+        for r in read_rows(p):
+            if len(r) < 2:
+                st["invalid"] += 1; continue
+            t, l = r[0].strip(), r[1].strip()
+            if l not in LABELS:
+                st["invalid"] += 1; continue
+            if not TARGET.search(t):
+                st["no_target"] += 1; continue
+            valid += 1
+            if t in merged:
+                st["conflicts" if merged[t][0] != l else "dups"] += 1
+            merged[t] = (l, name)
+        st["files"].append((name, valid))
+    return [(t, l, s) for t, (l, s) in merged.items()], st
+
+
+def append_feedback(text, label):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(os.path.join(DATA_DIR, FEEDBACK_FILE), "a", newline="", encoding="utf-8-sig") as fh:
+        csv.writer(fh).writerow([text, label])
+
+
+# ───────────── 3) 특징 추출 ─────────────
+STYLE_RE = [("S:?", re.compile(r"\?")), ("S:!", re.compile(r"!")),
+            ("S:...", re.compile(r"\.{2,}|…")), ("S:ㅋ", re.compile(r"ㅋ+")),
+            ("S:ㅎ", re.compile(r"ㅎ+")), ("S:ㅠ", re.compile(r"[ㅠㅜ]+")),
+            ("S:ㅡㅡ", re.compile(r"ㅡㅡ"))]
+
+
+def norm(tok):
+    return re.sub(r"[^\w]", "", tok)
+
+
+def style_feats(text, toks, f):
+    for name, rx in STYLE_RE:
+        if rx.search(text): f[name] = 1
+    f["S:짧음" if len(toks) <= 3 else "S:보통" if len(toks) <= 8 else "S:김"] = 1
+    if len(TARGET.findall(text)) >= 2: f["S:반복"] = 1
+
+
+def text_feats(tokens, f):
+    for tok in tokens:
+        f["w:" + tok] = 1
+        t = "^" + tok + "$"
+        for n in (2, 3):
+            for i in range(len(t) - n + 1):
+                f["c%d:%s" % (n, t[i:i + n])] = 1
+
+
+def feat_sentence(text):
+    """문장 전체를 어휘 주머니로 본다(위치 정보 없음)."""
+    toks, f = text.split(), Counter()
+    text_feats([norm(t) for t in toks if not TARGET.search(t) and norm(t)], f)
+    for t in toks:
+        if TARGET.search(t): f["T:" + norm(t)] = 1
+    style_feats(text, toks, f)
+    return f
+
+
+def feat_window(text, n):
+    """'시발' 앞뒤 n어절 + 바로 앞/뒤 단어 + 문장 속 위치를 본다."""
+    toks, f, keep = text.split(), Counter(), set()
+    for i, t in enumerate(toks):
+        if not TARGET.search(t): continue
+        f["T:" + norm(t)] = 1
+        f["POS:start" if i == 0 else "POS:end" if i == len(toks) - 1 else "POS:mid"] = 1
+        if i > 0 and not TARGET.search(toks[i - 1]) and norm(toks[i - 1]): f["L1:" + norm(toks[i - 1])] = 1
+        if i + 1 < len(toks) and not TARGET.search(toks[i + 1]) and norm(toks[i + 1]): f["R1:" + norm(toks[i + 1])] = 1
+        for d in range(-n, n + 1):
+            j = i + d
+            if d != 0 and 0 <= j < len(toks) and not TARGET.search(toks[j]): keep.add(j)
+    text_feats([norm(toks[j]) for j in sorted(keep) if norm(toks[j])], f)
+    style_feats(text, toks, f)
+    return f
+
+
+def pretty(k):
+    names = {"S:?": "물음표", "S:!": "느낌표", "S:...": "말줄임표", "S:ㅋ": "ㅋ 웃음", "S:ㅎ": "ㅎ 웃음",
+             "S:ㅠ": "ㅠ/ㅜ 울음", "S:ㅡㅡ": "ㅡㅡ", "S:짧음": "짧은 문장", "S:보통": "보통 길이 문장",
+             "S:김": "긴 문장", "S:반복": "'시발' 반복 사용"}
+    if k in names: return names[k]
+    if k.startswith("w:"): return "어절 '%s'" % k[2:]
+    if k[:3] in ("c2:", "c3:"):
+        return "글자조각 '%s'" % k[3:].replace("^", "[시작]").replace("$", "[끝]")
+    if k.startswith("L1:"): return "'시발' 바로 앞: %s" % k[3:]
+    if k.startswith("R1:"): return "'시발' 바로 뒤: %s" % k[3:]
+    if k.startswith("T:"): return "'시발' 표기: %s" % k[2:]
+    if k.startswith("POS:"):
+        return {"start": "'시발'이 문장 맨 앞", "mid": "'시발'이 문장 중간", "end": "'시발'이 문장 맨 끝"}[k[4:]]
+    return k
+
+
+# ───────────── 4) 학습하는 분류기 (다항 나이브 베이즈, 직접 구현) ─────────────
+class NB:
+    def __init__(self, alpha=0.5, balanced=False):
+        self.alpha, self.balanced = alpha, balanced
+
+    def fit(self, feats, labels):
+        self.cnt = {l: Counter() for l in LABELS}
+        self.tot, self.n, vocab = Counter(), Counter(), set()
+        for f, l in zip(feats, labels):
+            self.n[l] += 1
+            for k in f:
+                self.cnt[l][k] += 1; self.tot[l] += 1; vocab.add(k)
+        self.vocab, self.V = vocab, max(len(vocab), 1)
+        self.active = [l for l in LABELS if self.n[l] > 0]
+        N = sum(self.n.values())
+        self.prior = {l: (math.log(1 / len(self.active)) if self.balanced
+                          else math.log((self.n[l] + 1) / (N + len(LABELS)))) for l in self.active}
+        return self
+
+    def lp(self, l, k):
+        return math.log((self.cnt[l][k] + self.alpha) / (self.tot[l] + self.alpha * self.V))
+
+    def logp(self, f):
+        out = {}
+        for l in self.active:
+            out[l] = self.prior[l] + sum(self.lp(l, k) for k in f if k in self.vocab)
+        return out
+
+    def proba(self, f):
+        lg = self.logp(f)
+        m = max(lg.values())
+        ex = {l: math.exp(v - m) for l, v in lg.items()}
+        s = sum(ex.values())
+        return {l: ex.get(l, 0.0) / s for l in LABELS}
+
+    def predict(self, f):
+        lg = self.logp(f)
+        return max(lg, key=lg.get)
+
+    def explain(self, f, label, top=6):
+        """label 쪽으로 판단을 기울게 한 단서(어절·이웃·위치·문체 중심)."""
+        others = [o for o in self.active if o != label]
+        if not others: return []
+        res = []
+        for k in f:
+            if k not in self.vocab or k[:3] in ("c2:", "c3:"): continue
+            mean_o = sum(math.exp(self.lp(o, k)) for o in others) / len(others)
+            res.append((self.lp(label, k) - math.log(mean_o), k))
+        res.sort(reverse=True)
+        return [(pretty(k), s) for s, k in res[:top] if s > 0]
+
+
+# ───────────── 5) 평가 ─────────────
+def metrics(gold, pred):
+    pairs = [(g, p) for g, p in zip(gold, pred) if p is not None]
+    if not pairs: return 0.0, 0.0
+    acc = sum(g == p for g, p in pairs) / len(pairs)
+    f1s = []
+    for l in LABELS:
+        tp = sum(1 for g, p in pairs if g == l and p == l)
+        fp = sum(1 for g, p in pairs if g != l and p == l)
+        fn = sum(1 for g, p in pairs if g == l and p != l)
+        if tp + fp + fn == 0: continue
+        pr = tp / (tp + fp) if tp + fp else 0
+        rc = tp / (tp + fn) if tp + fn else 0
+        f1s.append(2 * pr * rc / (pr + rc) if pr + rc else 0)
+    return acc, (sum(f1s) / len(f1s) if f1s else 0.0)
+
+
+def cross_validate(data, n, balanced, k, seed=0):
+    texts, y = [d[0] for d in data], [d[1] for d in data]
+    N = len(data)
+    fs = [feat_sentence(t) for t in texts]
+    fw = [feat_window(t, n) for t in texts]
+    rnd, by = random.Random(seed), defaultdict(list)
+    for i, l in enumerate(y): by[l].append(i)
+    folds, c = [[] for _ in range(k)], 0
+    for l in LABELS:
+        idx = by[l][:]; rnd.shuffle(idx)
+        for i in idx:
+            folds[c % k].append(i); c += 1
+    preds = {m: [None] * N for m in ("base", "rule", "sent", "win")}
+    for fold in folds:
+        test = set(fold)
+        train = [i for i in range(N) if i not in test]
+        if not train or not test: continue
+        maj = Counter(y[i] for i in train).most_common(1)[0][0]
+        ms = NB(balanced=balanced).fit([fs[i] for i in train], [y[i] for i in train])
+        mw = NB(balanced=balanced).fit([fw[i] for i in train], [y[i] for i in train])
+        for i in test:
+            preds["base"][i] = maj
+            preds["rule"][i] = context_clf(texts[i], n)[0]
+            preds["sent"][i] = ms.predict(fs[i])
+            preds["win"][i] = mw.predict(fw[i])
+    return y, preds
+
+
+def learning_curve(data, n, balanced, repeats=5, steps=5, seed=0):
+    """훈련 데이터를 20%→100%로 늘릴 때 시험 정확도가 어떻게 변하는지."""
+    N = len(data)
+    if N < 20: return None
+    texts, y = [d[0] for d in data], [d[1] for d in data]
+    fs = [feat_sentence(t) for t in texts]
+    fw = [feat_window(t, n) for t in texts]
+    rnd = random.Random(seed)
+    sizes, acc = [0] * steps, {m: [0.0] * steps for m in ("base", "rule", "sent", "win")}
+    for _ in range(repeats):
+        idx = list(range(N)); rnd.shuffle(idx)
+        nt = max(4, N // 5)
+        test, pool = idx[:nt], idx[nt:]
+        rule_acc = sum(context_clf(texts[i], n)[0] == y[i] for i in test) / len(test)
+        for s in range(steps):
+            m = max(5, int(len(pool) * (s + 1) / steps))
+            tr = pool[:m]
+            sizes[s] += m / repeats
+            maj = Counter(y[i] for i in tr).most_common(1)[0][0]
+            ms = NB(balanced=balanced).fit([fs[i] for i in tr], [y[i] for i in tr])
+            mw = NB(balanced=balanced).fit([fw[i] for i in tr], [y[i] for i in tr])
+            acc["base"][s] += sum(maj == y[i] for i in test) / len(test) / repeats
+            acc["rule"][s] += rule_acc / repeats
+            acc["sent"][s] += sum(ms.predict(fs[i]) == y[i] for i in test) / len(test) / repeats
+            acc["win"][s] += sum(mw.predict(fw[i]) == y[i] for i in test) / len(test) / repeats
+    return sizes, acc
+
+
+MODEL_NAMES = {"base": "기준선: 단어만 (항상 최빈 라벨)", "rule": "규칙 기반 (고정 사전)",
+               "sent": "학습: 문장 전체", "win": "학습: 맥락 창 (위치·이웃 포함)"}
+CURVE_COLORS = {"base": "#999999", "rule": "#e0a030", "sent": "#58a65c", "win": "#3b7dd8"}
+KINDS = {"전체": None, "어절·이웃": ("w:", "L1:", "R1:"), "글자조각": ("c2:", "c3:"),
+         "문체·위치": ("S:", "POS:", "T:")}
+
+
+# ───────────── 6) GUI ─────────────
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("같은 욕설, 다른 감정: '시발'의 맥락 기반 감정 분석 (성장형 v2)")
+        self.geometry("940x720")
+        self.win, self.bal = tk.IntVar(value=3), tk.BooleanVar(value=False)
+        self.data, self.stats, self.cache, self.last_text = [], {}, {}, ""
+        top = ttk.Frame(self); top.pack(fill="x", padx=8, pady=(8, 0))
+        ttk.Label(top, text="문맥 창(앞뒤 어절)").pack(side="left")
+        ttk.Spinbox(top, from_=1, to=8, textvariable=self.win, width=4).pack(side="left", padx=4)
+        ttk.Checkbutton(top, text="라벨 균형 보정", variable=self.bal).pack(side="left", padx=12)
+        self.status = ttk.Label(top, text=""); self.status.pack(side="right")
+        nb = ttk.Notebook(self); nb.pack(fill="both", expand=True, padx=8, pady=8)
+        self.t1, self.t2, self.t3, self.t4 = (ttk.Frame(nb) for _ in range(4))
+        for fr, name in [(self.t1, "1. 데이터"), (self.t2, "2. 맥락 분석"),
+                         (self.t3, "3. 감정별 단서"), (self.t4, "4. 비교 실험")]:
+            nb.add(fr, text=name)
+        self.build_data(); self.build_analyze(); self.build_cues(); self.build_exp()
+        self.reload()
+
+    # ----- 데이터 -----
+    def build_data(self):
+        f = self.t1
+        bar = ttk.Frame(f); bar.pack(fill="x", padx=6, pady=6)
+        ttk.Button(bar, text="CSV 추가(복사)", command=self.add_csv).pack(side="left")
+        ttk.Button(bar, text="data 폴더 열기", command=self.open_dir).pack(side="left", padx=4)
+        ttk.Button(bar, text="새로고침(재학습)", command=self.reload).pack(side="left")
+        self.info = tk.Text(f, height=9, state="disabled"); self.info.pack(fill="x", padx=6)
+        self.tree = ttk.Treeview(f, columns=("text", "label", "src"), show="headings", height=10)
+        for c, t, w in [("text", "문장", 560), ("label", "라벨", 70), ("src", "출처 파일", 200)]:
+            self.tree.heading(c, text=t); self.tree.column(c, width=w, anchor="w" if c != "label" else "center")
+        self.tree.pack(fill="both", expand=True, padx=6, pady=6)
+        row = ttk.Frame(f); row.pack(fill="x", padx=6, pady=(0, 6))
+        self.ent = ttk.Entry(row); self.ent.pack(side="left", fill="x", expand=True)
+        self.cmb = ttk.Combobox(row, values=LABELS, width=6, state="readonly"); self.cmb.current(0)
+        self.cmb.pack(side="left", padx=4)
+        ttk.Button(row, text="직접 추가", command=self.manual_add).pack(side="left")
+
+    def reload(self):
+        self.data, self.stats = load_dataset()
+        self.cache = {}
+        self.tree.delete(*self.tree.get_children())
+        for t, l, s in self.data[:3000]:
+            self.tree.insert("", "end", values=(t, l, s))
+        cnt = Counter(l for _, l, _ in self.data)
+        st = self.stats
+        lines = [f"폴더: {DATA_DIR}",
+                 f"총 {len(self.data)}건 (중복 제거 후)   |   라벨: " + " · ".join(f"{l} {cnt[l]}" for l in LABELS),
+                 "파일별: " + ", ".join(f"{n} {v}건" for n, v in st["files"]),
+                 f"무시된 행(헤더·잘못된 라벨) {st['invalid']} / '시발' 없음 {st['no_target']} / "
+                 f"중복 {st['dups']} / 라벨 충돌(뒤 파일이 덮어씀) {st['conflicts']}"]
+        if len(self.data) > 3000: lines.append("※ 표에는 처음 3000건만 표시합니다. 학습에는 전부 사용됩니다.")
+        if len(self.data) < 30: lines.append("※ 데이터가 30건 미만이면 결과가 불안정합니다. CSV를 더 넣어 주세요.")
+        empty = [l for l in LABELS if cnt[l] == 0]
+        if empty: lines.append("※ 데이터가 없는 라벨은 예측되지 않습니다: " + ", ".join(empty))
+        self.info.config(state="normal"); self.info.delete("1.0", "end")
+        self.info.insert("end", "\n".join(lines)); self.info.config(state="disabled")
+        self.status.config(text=f"학습 데이터 {len(self.data)}건")
+
+    def add_csv(self):
+        ps = filedialog.askopenfilenames(filetypes=[("CSV", "*.csv")])
+        os.makedirs(DATA_DIR, exist_ok=True)
+        for p in ps:
+            base, ext = os.path.splitext(os.path.basename(p))
+            dest, k = os.path.join(DATA_DIR, base + ext), 1
+            while os.path.exists(dest):
+                dest = os.path.join(DATA_DIR, f"{base}_{k}{ext}"); k += 1
+            shutil.copy(p, dest)
+        if ps: self.reload()
+
+    def open_dir(self):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"): os.startfile(DATA_DIR)
+            elif sys.platform == "darwin": subprocess.Popen(["open", DATA_DIR])
+            else: subprocess.Popen(["xdg-open", DATA_DIR])
+        except Exception as e:
+            messagebox.showinfo("data 폴더", f"직접 여세요:\n{DATA_DIR}\n({e})")
+
+    def manual_add(self):
+        t = self.ent.get().strip()
+        if not TARGET.search(t):
+            return messagebox.showwarning("확인", "문장에 '시발'이 포함되어야 합니다.")
+        append_feedback(t, self.cmb.get()); self.ent.delete(0, "end"); self.reload()
+
+    # ----- 모델 캐시 -----
+    def get_models(self):
+        n, b = self.win.get(), self.bal.get()
+        if (n, b) not in self.cache:
+            y = [l for _, l, _ in self.data]
+            ms = NB(balanced=b).fit([feat_sentence(t) for t, _, _ in self.data], y)
+            mw = NB(balanced=b).fit([feat_window(t, n) for t, _, _ in self.data], y)
+            self.cache[(n, b)] = (ms, mw, Counter(y).most_common(1)[0][0])
+        return self.cache[(n, b)]
+
+    # ----- 맥락 분석 -----
+    def build_analyze(self):
+        f = self.t2
+        ttk.Label(f, text="문장 입력").pack(anchor="w", padx=8, pady=(10, 0))
+        self.inp = ttk.Entry(f, font=("", 12)); self.inp.pack(fill="x", padx=8)
+        self.inp.bind("<Return>", lambda e: self.analyze())
+        r = ttk.Frame(f); r.pack(fill="x", padx=8, pady=6)
+        ttk.Button(r, text="분석", command=self.analyze).pack(side="left")
+        self.out = tk.Text(f, height=18, state="disabled", font=("Consolas", 11))
+        self.out.pack(fill="both", expand=True, padx=8, pady=6)
+        r2 = ttk.Frame(f); r2.pack(fill="x", padx=8, pady=(0, 8))
+        ttk.Label(r2, text="정답이 이거라면:").pack(side="left")
+        self.fb = ttk.Combobox(r2, values=LABELS, width=6, state="readonly"); self.fb.current(0)
+        self.fb.pack(side="left", padx=4)
+        ttk.Button(r2, text="이 문장을 정답과 함께 데이터에 추가(→ 재학습)", command=self.feedback).pack(side="left")
+
+    def analyze(self):
+        t = self.inp.get().strip()
+        if not TARGET.search(t):
+            return messagebox.showwarning("확인", "'시발'이 포함된 문장을 입력하세요.")
+        self.last_text, n = t, self.win.get()
+        ms, mw, maj = self.get_models()
+        fs, fw = feat_sentence(t), feat_window(t, n)
+        ps, pw = ms.proba(fs), mw.proba(fw)
+        best_s, best_w = max(LABELS, key=lambda l: ps[l]), max(LABELS, key=lambda l: pw[l])
+        rule, sc, _ = context_clf(t, n)
+        tot = sum(sc[l] for l in LABELS)
+        rule_txt = f"{rule} ({sc[rule] / tot:.0%})" if tot else f"{rule} (단서 없음)"
+        L = [f"학습 데이터: {len(self.data)}건 | 문맥 창 ±{n}어절", "",
+             f"[기준선: 단어만]        {maj}",
+             f"[규칙 기반(고정 사전)]  {rule_txt}",
+             f"[학습: 문장 전체]       {best_s} ({ps[best_s]:.1%})",
+             f"[학습: 맥락 창]         {best_w} ({pw[best_w]:.1%})", "",
+             "감정별 비율 — 학습: 맥락 창"]
+        for l in LABELS:
+            L.append(f"{l:<3} {pw[l]:6.1%}  {'█' * round(pw[l] * 20)}")
+        ev = mw.explain(fw, best_w)
+        L += ["", "판단 근거: " + (", ".join(f"{k}({s:+.1f})" for k, s in ev) or "-"),
+              "", "※ 비율은 나이브 베이즈 추정치라 실제보다 자신만만하게 나오는 경향이 있습니다.",
+              "※ 데이터가 적을수록 근거가 우연에 흔들립니다."]
+        self.out.config(state="normal"); self.out.delete("1.0", "end")
+        self.out.insert("end", "\n".join(L)); self.out.config(state="disabled")
+
+    def feedback(self):
+        if not self.last_text:
+            return messagebox.showinfo("확인", "먼저 문장을 분석하세요.")
+        append_feedback(self.last_text, self.fb.get())
+        self.reload(); self.inp.delete(0, "end"); self.inp.insert(0, self.last_text); self.analyze()
+
+    # ----- 감정별 단서 -----
+    def build_cues(self):
+        f = self.t3
+        r = ttk.Frame(f); r.pack(fill="x", padx=8, pady=8)
+        ttk.Label(r, text="감정").pack(side="left")
+        self.cue_lab = ttk.Combobox(r, values=LABELS, width=6, state="readonly"); self.cue_lab.current(0)
+        self.cue_lab.pack(side="left", padx=4)
+        ttk.Label(r, text="종류").pack(side="left", padx=(10, 0))
+        self.cue_kind = ttk.Combobox(r, values=list(KINDS), width=10, state="readonly"); self.cue_kind.current(1)
+        self.cue_kind.pack(side="left", padx=4)
+        ttk.Button(r, text="단서 보기", command=self.show_cues).pack(side="left", padx=8)
+        self.cue_note = ttk.Label(f, text="이 감정에 특히 많이 몰려 있는 단서를 점수순으로 보여줍니다.")
+        self.cue_note.pack(anchor="w", padx=8)
+        self.cue_tree = ttk.Treeview(f, columns=("cue", "a", "b", "score"), show="headings", height=22)
+        for c, t, w in [("cue", "단서", 380), ("a", "이 감정에서(건)", 120), ("b", "다른 감정에서(건)", 130), ("score", "쏠림 점수", 100)]:
+            self.cue_tree.heading(c, text=t); self.cue_tree.column(c, width=w, anchor="w" if c == "cue" else "center")
+        self.cue_tree.pack(fill="both", expand=True, padx=8, pady=8)
+
+    def show_cues(self):
+        lab, kinds = self.cue_lab.get(), KINDS[self.cue_kind.get()]
+        _, mw, _ = self.get_models()
+        self.cue_tree.delete(*self.cue_tree.get_children())
+        if lab not in mw.active:
+            self.cue_note.config(text=f"'{lab}' 라벨 데이터가 없습니다."); return
+        others = [o for o in mw.active if o != lab]
+        t_o = sum(mw.tot[o] for o in others)
+        t_l = mw.tot[lab]; a = mw.alpha
+        min_c = 2 if len(self.data) >= 30 else 1
+        rows = []
+        for k, c in mw.cnt[lab].items():
+            if c < min_c or (kinds and not k.startswith(kinds)): continue
+            c_o = sum(mw.cnt[o][k] for o in others)
+            sc = math.log((c + a) / (t_l + a * mw.V)) - math.log((c_o + a) / (t_o + a * mw.V)) if others else 0
+            rows.append((sc, k, c, c_o))
+        rows.sort(reverse=True)
+        for sc, k, c, c_o in rows[:60]:
+            self.cue_tree.insert("", "end", values=(pretty(k), c, c_o, f"{sc:+.2f}"))
+        self.cue_note.config(text=f"'{lab}' 단서 (최소 {min_c}회 이상 등장한 것만, 상위 60개). 데이터가 늘수록 믿을 만해집니다.")
+
+    # ----- 비교 실험 -----
+    def build_exp(self):
+        f = self.t4
+        r = ttk.Frame(f); r.pack(fill="x", padx=8, pady=8)
+        ttk.Button(r, text="실험 실행 (교차검증 + 학습곡선)", command=self.run_exp).pack(side="left")
+        self.exp_note = ttk.Label(r, text=""); self.exp_note.pack(side="left", padx=10)
+        self.res = ttk.Treeview(f, columns=("m", "acc", "f1"), show="headings", height=4)
+        for c, t, w in [("m", "방식", 360), ("acc", "정확도", 100), ("f1", "macro-F1", 100)]:
+            self.res.heading(c, text=t); self.res.column(c, width=w, anchor="w" if c == "m" else "center")
+        self.res.pack(fill="x", padx=8)
+        ttk.Label(f, text="혼동행렬 — 학습: 맥락 창 (행: 정답, 열: 예측)").pack(anchor="w", padx=8, pady=(8, 0))
+        self.cm = ttk.Treeview(f, columns=("g",) + tuple(LABELS) + ("rc",), show="headings", height=5)
+        for c in self.cm["columns"]:
+            self.cm.heading(c, text={"g": "정답", "rc": "재현율"}.get(c, c)); self.cm.column(c, width=90, anchor="center")
+        self.cm.pack(fill="x", padx=8, pady=4)
+        ttk.Label(f, text="학습곡선 — 훈련 데이터가 늘면 정확도가 오르는가?").pack(anchor="w", padx=8, pady=(8, 0))
+        self.cv = tk.Canvas(f, height=240, bg="white"); self.cv.pack(fill="x", padx=8, pady=4)
+
+    def run_exp(self):
+        N, n, b = len(self.data), self.win.get(), self.bal.get()
+        if N < 10:
+            return messagebox.showinfo("확인", "데이터가 10건 이상이어야 실험할 수 있습니다.")
+        self.config(cursor="watch"); self.update_idletasks()
+        try:
+            k = 5 if N >= 25 else 3
+            y, preds = cross_validate(self.data, n, b, k)
+            self.res.delete(*self.res.get_children())
+            for m in ("base", "rule", "sent", "win"):
+                acc, f1 = metrics(y, preds[m])
+                self.res.insert("", "end", values=(MODEL_NAMES[m], f"{acc:.1%}", f"{f1:.1%}"))
+            conf = defaultdict(Counter)
+            for g, p in zip(y, preds["win"]):
+                if p is not None: conf[g][p] += 1
+            self.cm.delete(*self.cm.get_children())
+            for g in LABELS:
+                tot = sum(conf[g].values())
+                if tot: self.cm.insert("", "end", values=(g, *[conf[g][p] for p in LABELS], f"{conf[g][g] / tot:.0%}"))
+            self.exp_note.config(text=f"N={N} | {k}겹 교차검증 | 창 ±{n}")
+            self.draw_curve(learning_curve(self.data, n, b))
+        finally:
+            self.config(cursor="")
+
+    def draw_curve(self, lc):
+        cv = self.cv; cv.delete("all")
+        W = cv.winfo_width() if cv.winfo_width() > 100 else 860
+        H = int(cv["height"]); L, R, T, B = 55, 170, 15, 32
+        if not lc:
+            cv.create_text(W // 2, H // 2, text="데이터가 20건 이상이면 학습곡선이 표시됩니다."); return
+        sizes, acc = lc
+        x0, x1 = sizes[0], sizes[-1]
+        X = lambda v: L + (v - x0) / ((x1 - x0) or 1) * (W - L - R)
+        Y = lambda v: H - B - v * (H - B - T)
+        for v in (0, .25, .5, .75, 1):
+            cv.create_line(L, Y(v), W - R, Y(v), fill="#e5e5e5"); cv.create_text(L - 6, Y(v), text=f"{v:.0%}", anchor="e")
+        for s in sizes: cv.create_text(X(s), H - B + 12, text=f"{s:.0f}")
+        cv.create_text((L + W - R) // 2, H - 6, text="훈련 데이터 수(건)")
+        for i, m in enumerate(("base", "rule", "sent", "win")):
+            pts = [(X(s), Y(a)) for s, a in zip(sizes, acc[m])]
+            for p, q in zip(pts, pts[1:]): cv.create_line(*p, *q, fill=CURVE_COLORS[m], width=2)
+            for p in pts: cv.create_oval(p[0] - 3, p[1] - 3, p[0] + 3, p[1] + 3, fill=CURVE_COLORS[m], width=0)
+            cv.create_line(W - R + 12, 30 + i * 22, W - R + 32, 30 + i * 22, fill=CURVE_COLORS[m], width=3)
+            cv.create_text(W - R + 38, 30 + i * 22, text=MODEL_NAMES[m].split(" (")[0], anchor="w", font=("", 9))
+
+
+if __name__ == "__main__":
+    App().mainloop()
